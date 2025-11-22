@@ -14,6 +14,7 @@ add_executable(vitals_service vitals_service.cpp)
 
 target_link_libraries(vitals_service
     SmartSpectra::Container
+    SmartSpectra::Gui
     ${OpenCV_LIBS}
     nlohmann_json::nlohmann_json
     pthread

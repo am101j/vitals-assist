@@ -13,6 +13,8 @@
 #include <smartspectra/container/settings.hpp>
 #include <physiology/modules/messages/metrics.h>
 #include <glog/logging.h>
+#include <smartspectra/gui/opencv_hud.hpp>
+#include <opencv2/highgui.hpp>
 
 using json = nlohmann::json;
 using namespace presage::smartspectra;
@@ -26,6 +28,7 @@ std::unique_ptr<std::thread> processing_thread;
 
 // SmartSpectra Container
 std::unique_ptr<container::CpuContinuousRestForegroundContainer> container_ptr;
+std::unique_ptr<gui::OpenCvHud> hud;
 
 void run_smartspectra(std::string api_key) {
     LOG(INFO) << "Starting SmartSpectra processing thread...";
@@ -38,13 +41,16 @@ void run_smartspectra(std::string api_key) {
 
         settings.video_source.device_index = 0;
         settings.video_source.resolution_selection_mode = video_source::ResolutionSelectionMode::Auto;
-        settings.video_source.auto_lock = true;
-        settings.headless = true; // No GUI for microservice
+        settings.video_source.auto_lock = false;
+        settings.headless = true; // Disable SDK internal GUI to avoid duplicate windows
         settings.enable_edge_metrics = true;
         settings.continuous.preprocessed_data_buffer_duration_s = 0.5;
         settings.integration.api_key = api_key;
 
         container_ptr = std::make_unique<container::CpuContinuousRestForegroundContainer>(settings);
+        
+        // Initialize HUD (x, y, width, height) - Adjusted for 640x360 resolution
+        hud = std::make_unique<gui::OpenCvHud>(10, 0, 600, 200);
 
         // Callback for metrics
         auto status = container_ptr->SetOnCoreMetricsOutput(
@@ -57,12 +63,45 @@ void run_smartspectra(std::string api_key) {
                 if (metrics.breathing().has_strict()) {
                     current_breathing = metrics.breathing().strict().value();
                 }
+                
+                // Update HUD with new metrics
+                if (hud) {
+                    hud->UpdateWithNewMetrics(metrics);
+                }
+                
                 return absl::OkStatus();
             }
         );
         
         if (!status.ok()) {
             LOG(ERROR) << "Failed to set metrics callback: " << status.message();
+            return;
+        }
+        
+        // Callback for video output (Required for HUD rendering)
+        status = container_ptr->SetOnVideoOutput(
+            [](cv::Mat& frame, int64_t timestamp) {
+                if (hud) {
+                    auto render_status = hud->Render(frame);
+                    if (!render_status.ok()) {
+                        // Suppress frequent warnings
+                        // LOG(WARNING) << "HUD render failed: " << render_status.message();
+                    }
+                }
+                
+                // Show the frame (OpenCV window)
+                cv::imshow("SmartSpectra Vitals", frame);
+                
+                char key = cv::waitKey(1) & 0xFF;
+                if (key == 'q' || key == 27) {
+                    return absl::CancelledError("User quit");
+                }
+                return absl::OkStatus();
+            }
+        );
+
+        if (!status.ok()) {
+            LOG(ERROR) << "Failed to set video callback: " << status.message();
             return;
         }
 
@@ -72,8 +111,15 @@ void run_smartspectra(std::string api_key) {
         }
 
         if (auto s = container_ptr->Run(); !s.ok()) {
-             // Run() blocks until stopped or error
-             LOG(ERROR) << "Container run failed: " << s.message();
+             // Run() might return immediately in headless mode or if non-blocking
+             if (!absl::IsCancelled(s)) {
+                LOG(INFO) << "Container Run() returned: " << s.message();
+             }
+        }
+
+        // Keep thread alive since Run() might be non-blocking in headless mode
+        while (is_running) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
     } catch (const std::exception& e) {
